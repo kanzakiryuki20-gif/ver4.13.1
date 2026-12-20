@@ -1,0 +1,403 @@
+rules_version = '2';
+
+// ============================================================================
+// Anh Sơn SafeMap — Production Cloud Firestore Security Rules
+// ============================================================================
+// Deploy these rules in Firebase Console -> Firestore Database -> Rules,
+// or via Firebase CLI: `firebase deploy --only firestore:rules`
+//
+// Security design:
+// 1. Private user data (`users/{userId}` and `memberSafetyProfiles/{userId}`):
+//    strictly isolated to the authenticated owner (`request.auth.uid == userId`).
+//    No user can read, modify, or delete another user's private profile.
+// 2. Role escalation prevention:
+//    Users cannot assign themselves `role == 'admin'` from the client.
+//    Admin elevation must be done via Firebase Console or Admin SDK.
+// 3. Public-read / Authenticated-write collections (`reports`, `liveAnnouncements`):
+//    Public visitors can view live hazard reports and community alerts on the map
+//    (phone numbers live separately in `reportContacts`, readable by author/admin),
+//    while only signed-in users can publish documents tagged with their own
+//    `authorUid == request.auth.uid`, and only the author (or an admin) can edit/delete.
+// ============================================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---- Shared Helper Functions ----
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    // Admin = custom claim `admin: true` (đặt bằng functions/set-admin.cjs, chỉ máy chủ làm được)
+    // hoặc hồ sơ users/{uid} có role == 'admin'.
+    function isAdmin() {
+      return isSignedIn()
+        && (request.auth.token.get('admin', false) == true
+          || (exists(/databases/$(database)/documents/users/$(request.auth.uid))
+            && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin'));
+    }
+
+    // Ai được tự ghi role 'admin' vào hồ sơ: chỉ người có custom claim, hoặc đúng email
+    // quản trị ĐÃ XÁC MINH (không thể giả mạo bằng cách đăng ký trước địa chỉ đó).
+    function mayBecomeAdmin() {
+      return request.auth.token.get('admin', false) == true
+        || (request.auth.token.email == 'admin@anhson.vn' && request.auth.token.get('email_verified', false) == true);
+    }
+
+    function validNonEmptyString(val, maxLen) {
+      return val is string && val.size() > 0 && val.size() <= maxLen;
+    }
+
+    // ------------------------------------------------------------------------
+    // 1. PRIVATE USER PROFILES: users/{userId}
+    // ------------------------------------------------------------------------
+    // Created automatically upon Sign Up. Only the owning user (or admin) can read.
+    // Only the owner can create or update their own document, and `role` cannot
+    // be self-escalated to 'admin' except for the bootstrap admin account.
+    match /users/{userId} {
+      allow read: if isOwner(userId) || isAdmin();
+
+      allow create: if isOwner(userId)
+        && request.resource.data.userId == request.auth.uid
+        && validNonEmptyString(request.resource.data.email, 160)
+        && validNonEmptyString(request.resource.data.displayName, 80)
+        && (
+          !('role' in request.resource.data)
+          || request.resource.data.role == 'member'
+          || (request.resource.data.role == 'admin' && mayBecomeAdmin())
+        );
+
+      allow update: if isOwner(userId)
+        && request.resource.data.userId == resource.data.userId
+        && (
+          request.resource.data.role == resource.data.role
+          || (request.resource.data.role == 'admin' && mayBecomeAdmin())
+        );
+
+      allow delete: if false; // Preserve user audit integrity
+    }
+
+    // ------------------------------------------------------------------------
+    // 2. PROTECTED MEMBER SAFETY DASHBOARD: memberSafetyProfiles/{userId}
+    // ------------------------------------------------------------------------
+    // Stores each member's household preparedness plan, preferred alert window,
+    // terrain zone, and evacuation notes. Strictly private to the logged-in owner.
+    match /memberSafetyProfiles/{userId} {
+      allow read: if isOwner(userId);
+
+      allow create, update: if isOwner(userId)
+        && request.resource.data.userId == request.auth.uid
+        && validNonEmptyString(request.resource.data.displayName, 80)
+        && validNonEmptyString(request.resource.data.communeZone, 120)
+        && request.resource.data.terrainType in [2, 4, 7, 9]
+        && request.resource.data.preparednessLevel in ['co-ban', 'nang-cao', 'tinh-nguyen-vien']
+        && (!('checklist' in request.resource.data)
+            || (request.resource.data.checklist is list && request.resource.data.checklist.size() <= 30));
+
+      allow delete: if isOwner(userId);
+    }
+
+    // ------------------------------------------------------------------------
+    // 3. COMMUNITY FLOOD & LANDSLIDE REPORTS: reports/{reportId}
+    // ------------------------------------------------------------------------
+    // Publicly readable so the community hazard map and risk index R work
+    // immediately for all residents.
+    // Writes require authentication and enforce `authorUid == request.auth.uid`.
+    // Only an admin can verify/reject reports (`status` transitions), while
+    // authors can delete their own pending/demo reports.
+    match /reports/{reportId} {
+      allow read: if true;
+
+      allow create: if isSignedIn()
+        && request.resource.data.authorUid == request.auth.uid
+        && validNonEmptyString(request.resource.data.desc, 500)
+        && request.resource.data.lat is number
+        && request.resource.data.lng is number
+        && request.resource.data.lat >= -90 && request.resource.data.lat <= 90
+        && request.resource.data.lng >= -180 && request.resource.data.lng <= 180
+        && request.resource.data.code is string
+        && request.resource.data.code.size() <= 40
+        && (!('usedDefaultPoint' in request.resource.data) || request.resource.data.usedDefaultPoint is bool)
+        && (!('R' in request.resource.data)
+            || (request.resource.data.R is number && request.resource.data.R >= 0 && request.resource.data.R <= 10))
+        // Tên và số điện thoại người gửi KHÔNG được nằm ở đây (ai cũng đọc được) → reportContacts.
+        && (!('reporterPhone' in request.resource.data) || request.resource.data.reporterPhone == '')
+        && (!('reporterName' in request.resource.data) || request.resource.data.reporterName == '')
+        && (!('photoDataUrl' in request.resource.data)
+            || request.resource.data.photoDataUrl == null
+            || (request.resource.data.photoDataUrl is string && request.resource.data.photoDataUrl.size() < 700000))
+        && (
+          // Normal members can only create reports waiting for moderation.
+          (request.resource.data.status == 'pending' && request.resource.data.verifiedBy == null)
+          // Only admins may seed demo data that is already verified/rejected.
+          || (isAdmin() && request.resource.data.demo == true
+              && request.resource.data.status in ['pending', 'verified', 'rejected'])
+        );
+
+      // Tác giả chỉ sửa được khi báo cáo CÒN CHỜ DUYỆT, và chỉ các trường nội dung trong danh sách
+      // cho phép (BUG-037). Trạng thái, mã, thời gian tạo, chủ sở hữu, cờ usedDefaultPoint, chỉ số R,
+      // loại sự cố, địa hình, các trường kiểm duyệt đều bị khóa. Tọa độ sửa được nhưng phải hợp lệ.
+      // Báo cáo đã xác thực hoặc bị từ chối bị khóa hoàn toàn với tác giả (BUG-028).
+      allow update: if isAdmin()
+        || (
+          isSignedIn()
+          && resource.data.authorUid == request.auth.uid
+          && resource.data.status == 'pending'
+          && request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['desc', 'locationName', 'severity', 'photoDataUrl', 'lat', 'lng', 'updatedAt'])
+          && validNonEmptyString(request.resource.data.desc, 500)
+          && (!('locationName' in request.resource.data)
+              || (request.resource.data.locationName is string && request.resource.data.locationName.size() <= 120))
+          && (!('severity' in request.resource.data) || request.resource.data.severity in ['low', 'medium', 'high'])
+          && request.resource.data.lat is number && request.resource.data.lng is number
+          && request.resource.data.lat >= -90 && request.resource.data.lat <= 90
+          && request.resource.data.lng >= -180 && request.resource.data.lng <= 180
+          && (!('photoDataUrl' in request.resource.data)
+              || request.resource.data.photoDataUrl == null
+              || (request.resource.data.photoDataUrl is string && request.resource.data.photoDataUrl.size() < 700000))
+        );
+
+      // Tác giả chỉ tự xóa được báo cáo còn chờ duyệt; báo cáo đã xử lý do quản trị viên quyết định.
+      allow delete: if isAdmin()
+        || (isSignedIn() && resource.data.authorUid == request.auth.uid && resource.data.status == 'pending');
+    }
+
+    // ------------------------------------------------------------------------
+    // 3b. PRIVATE REPORT CONTACTS: reportContacts/{reportId}
+    // ------------------------------------------------------------------------
+    // Reporter name & phone numbers are kept out of the public `reports` collection.
+    // Only the author and admins can read them.
+    match /reportContacts/{reportId} {
+      allow read: if isAdmin()
+        || (isSignedIn() && resource.data.authorUid == request.auth.uid);
+      allow create: if isSignedIn()
+        && request.resource.data.authorUid == request.auth.uid
+        && request.resource.data.phone is string
+        && request.resource.data.phone.size() <= 20
+        && (!('name' in request.resource.data)
+            || (request.resource.data.name is string && request.resource.data.name.size() <= 60));
+      allow update: if false;
+      allow delete: if isAdmin()
+        || (isSignedIn() && resource.data.authorUid == request.auth.uid);
+    }
+
+    // ------------------------------------------------------------------------
+    // 4. REAL-TIME LIVE FIELD FEED: liveAnnouncements/{docId}
+    // ------------------------------------------------------------------------
+    // Real-time community check-ins & flood/landslide alerts synced via
+    // Firestore `onSnapshot` listeners across all connected tabs.
+    // Publicly readable; authenticated users can post updates owned by their UID,
+    // and only the author or an admin can edit or delete an entry.
+    match /liveAnnouncements/{docId} {
+      allow read: if true;
+
+      allow create: if isSignedIn()
+        && request.resource.data.authorUid == request.auth.uid
+        && validNonEmptyString(request.resource.data.authorName, 80)
+        && validNonEmptyString(request.resource.data.zone, 100)
+        && validNonEmptyString(request.resource.data.message, 320)
+        && request.resource.data.level in ['safe', 'watch', 'danger'];
+
+      // Người đăng chỉ sửa được nội dung và mức độ; tên, khu vực, thời gian tạo, chủ sở hữu giữ nguyên (BUG-034).
+      allow update: if isAdmin()
+        || (
+          isSignedIn()
+          && resource.data.authorUid == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['message', 'level', 'updatedAt'])
+          && validNonEmptyString(request.resource.data.message, 320)
+          && request.resource.data.level in ['safe', 'watch', 'danger']
+          && (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt == request.time)
+        );
+
+      allow delete: if isAdmin()
+        || (isSignedIn() && resource.data.authorUid == request.auth.uid);
+    }
+
+    // ------------------------------------------------------------------------
+    // 5. AUDIT LOGS: auditLogs/{logId}
+    // ------------------------------------------------------------------------
+    // Immutable activity trail for authenticated operations.
+    // Thao tác chỉ quản trị viên mới được ghi nhật ký.
+    function adminActions() {
+      return ['verify', 'reject', 'demo-seed', 'demo-clear', 'hotnews.publish', 'hydro.publish'];
+    }
+    // Thao tác thành viên thường được ghi nhật ký (về chính hành động của mình).
+    function memberActions() {
+      return ['submit', 'delete', 'export', 'kit-save', 'profile-save', 'live-post', 'forum.post', 'forum.delete'];
+    }
+
+    match /auditLogs/{logId} {
+      allow read: if isAdmin();
+      // Danh tính lấy từ phiên đăng nhập, không do người dùng tự khai:
+      //  - actorUid phải đúng uid đang đăng nhập;
+      //  - actor = 'admin' chỉ khi thật sự là quản trị viên, ngược lại phải đúng email của tài khoản;
+      //  - action nằm trong danh sách cho phép, thao tác quản trị chỉ quản trị viên được ghi;
+      //  - chỉ có đúng các trường quy định, độ dài giới hạn, thời gian do máy chủ đặt.
+      allow create: if isSignedIn()
+        && request.resource.data.keys().hasOnly(['ts', 'action', 'detail', 'entityId', 'actor', 'actorUid', 'at'])
+        && request.resource.data.actorUid == request.auth.uid
+        && request.resource.data.at == request.time
+        && request.resource.data.ts is string && request.resource.data.ts.size() <= 40
+        && request.resource.data.detail is string && request.resource.data.detail.size() <= 300
+        && request.resource.data.entityId is string && request.resource.data.entityId.size() <= 80
+        && (
+          (isAdmin() && request.resource.data.actor == 'admin'
+            && request.resource.data.action in adminActions().concat(memberActions()))
+          || (request.resource.data.actor == request.auth.token.get('email', 'member')
+            && request.resource.data.action in memberActions())
+        );
+      allow update, delete: if false;
+    }
+
+    // ------------------------------------------------------------------------
+    // 6. COMMUNITY FORUM: forumPosts/{postId} (+ media chunks, comments, likes)
+    // ------------------------------------------------------------------------
+    // Everyone can read. Signed-in members create posts owned by their UID.
+    // Media files (images, video, voice) are stored as base64 chunks in
+    // forumPosts/{postId}/media/{mediaId}/chunks/{i}, writable only by the
+    // post author. Like/comment counters may only move by exactly one.
+    function postDoc(postId) {
+      return get(/databases/$(database)/documents/forumPosts/$(postId)).data;
+    }
+    function isPostAuthor(postId) {
+      return isSignedIn() && postDoc(postId).authorUid == request.auth.uid;
+    }
+    function postPath(postId) {
+      return /databases/$(database)/documents/forumPosts/$(postId);
+    }
+    function likePath(postId, uid) {
+      return /databases/$(database)/documents/forumPosts/$(postId)/likes/$(uid);
+    }
+    function commentPath(postId, cid) {
+      return /databases/$(database)/documents/forumPosts/$(postId)/comments/$(cid);
+    }
+    // BUG-035: bộ đếm chỉ đổi khi CÙNG LÔ GHI có đúng một lượt thích / bình luận thật được thêm hoặc xóa.
+    function likeStep(postId) {
+      let d = request.resource.data;
+      let liking = d.likeCount == resource.data.likeCount + 1
+        && !exists(likePath(postId, request.auth.uid)) && existsAfter(likePath(postId, request.auth.uid));
+      let unliking = d.likeCount == resource.data.likeCount - 1
+        && exists(likePath(postId, request.auth.uid)) && !existsAfter(likePath(postId, request.auth.uid));
+      return d.commentCount == resource.data.commentCount && d.get('lastLikeBy', '') == request.auth.uid
+        && (liking || unliking);
+    }
+    function commentStep(postId) {
+      let d = request.resource.data;
+      let cid = d.get('lastCommentId', '');
+      let adding = d.commentCount == resource.data.commentCount + 1
+        && !exists(commentPath(postId, cid)) && existsAfter(commentPath(postId, cid))
+        && getAfter(commentPath(postId, cid)).data.authorUid == request.auth.uid;
+      let removing = d.commentCount == resource.data.commentCount - 1
+        && exists(commentPath(postId, cid)) && !existsAfter(commentPath(postId, cid));
+      return d.likeCount == resource.data.likeCount && cid is string && cid.size() > 0
+        && (adding || removing);
+    }
+
+    match /forumPosts/{postId} {
+      allow read: if true;
+
+      allow create: if isSignedIn()
+        && request.resource.data.authorUid == request.auth.uid
+        && validNonEmptyString(request.resource.data.authorName, 80)
+        && request.resource.data.text is string && request.resource.data.text.size() <= 2000
+        && request.resource.data.area is string && request.resource.data.area.size() <= 80
+        && request.resource.data.topic in ['tinh-hinh', 'hoi-dap', 'can-giup', 'ho-tro', 'khac']
+        && request.resource.data.media is list && request.resource.data.media.size() <= 6
+        && (request.resource.data.text.size() > 0 || request.resource.data.media.size() > 0)
+        && request.resource.data.likeCount == 0
+        && request.resource.data.commentCount == 0
+        && request.resource.data.createdAt == request.time;
+
+      // Chỉ bộ đếm, và mỗi thay đổi phải khớp với một lượt thích / bình luận thật trong cùng lô ghi.
+      allow update: if isSignedIn()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likeCount', 'commentCount', 'lastLikeBy', 'lastCommentId'])
+        && request.resource.data.likeCount >= 0 && request.resource.data.commentCount >= 0
+        && (likeStep(postId) || commentStep(postId));
+
+      allow delete: if isAdmin() || (isSignedIn() && resource.data.authorUid == request.auth.uid);
+
+      match /media/{mediaId}/chunks/{chunkId} {
+        allow read: if true;
+        allow create: if isPostAuthor(postId)
+          && request.resource.data.authorUid == request.auth.uid
+          && request.resource.data.i is int
+          && request.resource.data.data is string
+          && request.resource.data.data.size() <= 950000;
+        allow update: if false;
+        allow delete: if isAdmin() || isPostAuthor(postId)
+          || (isSignedIn() && resource.data.authorUid == request.auth.uid);
+      }
+
+      match /comments/{commentId} {
+        allow read: if true;
+        allow create: if isSignedIn()
+          && exists(postPath(postId))
+          && request.resource.data.authorUid == request.auth.uid
+          && validNonEmptyString(request.resource.data.authorName, 80)
+          && validNonEmptyString(request.resource.data.text, 600)
+          && request.resource.data.createdAt == request.time
+          && getAfter(postPath(postId)).data.commentCount == get(postPath(postId)).data.commentCount + 1;
+        allow update: if false;
+        // Người viết bình luận tự xóa thì phải giảm bộ đếm cùng lúc; chủ bài / QTV được xóa khi dọn bài.
+        allow delete: if isAdmin() || isPostAuthor(postId)
+          || (isSignedIn() && resource.data.authorUid == request.auth.uid
+              && getAfter(postPath(postId)).data.commentCount == get(postPath(postId)).data.commentCount - 1);
+      }
+
+      match /likes/{likeUid} {
+        allow read: if true;
+        allow create: if isOwner(likeUid)
+          && exists(postPath(postId))
+          && request.resource.data.uid == request.auth.uid
+          && getAfter(postPath(postId)).data.likeCount == get(postPath(postId)).data.likeCount + 1;
+        allow update: if false;
+        allow delete: if isAdmin() || isPostAuthor(postId)
+          || (isOwner(likeUid)
+              && getAfter(postPath(postId)).data.likeCount == get(postPath(postId)).data.likeCount - 1);
+      }
+    }
+
+    // ------------------------------------------------------------------------
+    // 7. HOT NEWS & HYDRO BULLETINS (admin-published, public)
+    // ------------------------------------------------------------------------
+    match /hotNews/{id} {
+      allow read: if true;
+      allow create: if isAdmin()
+        && request.resource.data.authorUid == request.auth.uid
+        && validNonEmptyString(request.resource.data.title, 120)
+        && validNonEmptyString(request.resource.data.body, 1200)
+        && request.resource.data.level in ['info', 'watch', 'danger']
+        && request.resource.data.pinned is bool
+        && request.resource.data.expiresAt is timestamp;
+      allow update: if isAdmin()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['pinned', 'expiresAt']);
+      allow delete: if isAdmin();
+    }
+
+    match /hydroBulletins/{id} {
+      allow read: if true;
+      allow create: if isAdmin()
+        && request.resource.data.authorUid == request.auth.uid
+        && validNonEmptyString(request.resource.data.title, 140)
+        && request.resource.data.body is string && request.resource.data.body.size() <= 1500
+        && request.resource.data.source in ['banve', 'kttv', 'nchmf', 'khac']
+        && request.resource.data.level in ['info', 'watch', 'danger']
+        && request.resource.data.url is string && request.resource.data.url.size() <= 300
+        && (request.resource.data.waterLevel == null || request.resource.data.waterLevel is number)
+        && (request.resource.data.inflow == null || request.resource.data.inflow is number)
+        && (request.resource.data.outflow == null || request.resource.data.outflow is number);
+      allow update: if false;
+      allow delete: if isAdmin();
+    }
+
+    // Deny all other collections by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

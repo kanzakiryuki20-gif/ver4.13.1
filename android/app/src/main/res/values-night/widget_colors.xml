@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="w_surface">#151E2E</color>
+    <color name="w_surface2">#1F2A3D</color>
+    <color name="w_on">#E6ECF5</color>
+    <color name="w_muted">#9EABC0</color>
+    <color name="w_track">#2C3850</color>
+    <color name="w_brand">#8FB4F5</color>
+    <color name="w_safe">#3DBB84</color>
+    <color name="w_watch">#F0953A</color>
+    <color name="w_danger">#F26B6B</color>
+    <color name="w_none">#93A5A9</color>
+    <color name="w_flood">#5DB3E6</color>
+    <color name="w_slide">#D29A6A</color>
+    <color name="w_call_bg">#4A2426</color>
+    <color name="w_call_on">#FFB4AB</color>
+    <color name="w_report">#F0953A</color>
+    <color name="w_report_on">#2A1600</color>
+    <color name="w_hazard_bg">#3A2A16</color>
+    <color name="w_hazard_on">#FFD8A8</color>
+</resources>
